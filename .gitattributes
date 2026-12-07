@@ -1,0 +1,4 @@
+# Keep shell scripts LF so the published sha256 of bootstrap.sh is the same everywhere.
+*.sh     text eol=lf
+*.sha256 text eol=lf
+*.md     text eol=lf

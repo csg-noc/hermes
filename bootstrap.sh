@@ -1,0 +1,591 @@
+#!/bin/bash
+# csg-noc/hermes launcher: bootstrap.sh
+#
+# Sets a Mac up to download the csg-noc Hermes kit. Every step is safe to re-run;
+# each run picks up where the last one stopped.
+#
+#   1. Download GitHub's official `gh` command-line tool (pinned version, checked
+#      against sha256 values written below) into ~/hermes-noc/bin. No admin, no Homebrew.
+#   2. Sign the person in to GitHub with a one-time browser code
+#      (`gh auth login --web`). gh keeps the login in the macOS keychain.
+#   3. Check the person is an active member of the csg-noc GitHub organization.
+#   4. Download the latest hermes-kit release into ~/hermes-noc/kit-<version>
+#      (skipped if that folder is already there).
+#
+# Writes only inside ~/hermes-noc, plus the gh login (macOS keychain, and gh's own
+# settings in ~/.config/gh). Never uses sudo. Never reads, prints or stores a token.
+#
+# Usage:
+#   /bin/bash ~/hermes-noc/bootstrap.sh            run the steps
+#   /bin/bash ~/hermes-noc/bootstrap.sh --check    only report state; changes nothing
+#   options: --kit-tag TAG   download this kit release instead of the latest one
+#            --wait SECONDS  how long to wait for a pending GitHub sign-in (default 300)
+#            --no-browser    don't open the sign-in page in the browser
+#            --help
+#
+# Exit codes (the step that stopped):
+#   0  done: kit downloaded; the last line names its START-HERE.md
+#   2  wrong usage
+#   3  this computer can't run it (not macOS, macOS older than 12, or run as root/sudo)
+#  10  gh download failed (network); safe to re-run
+#  11  CHECKSUM MISMATCH: stop, don't retry, don't work around it
+#  12  gh downloaded and verified but won't run
+#  20  waiting for the person to approve the GitHub sign-in (code printed); re-run after
+#  21  sign-in couldn't start or failed
+#  30  csg-noc invite not accepted yet
+#  31  not a member of csg-noc and no invite
+#  32  membership check failed for another reason
+#  40  no hermes-kit release yet
+#  41  signed in and a member, but can't see the hermes-kit repo
+#  42  kit download or unpack failed; safe to re-run
+#  43  the kit download has no START-HERE.md
+#  44  (--check only) a kit release exists but isn't downloaded yet
+
+set -u
+umask 022
+
+LAUNCHER_VERSION="0.1.0"
+ORG="csg-noc"
+KIT_REPO="csg-noc/hermes-kit"
+GH_HOSTNAME="github.com"
+
+# ---- Pinned GitHub CLI --------------------------------------------------------
+# From https://github.com/cli/cli/releases/tag/v2.106.0 (pinned one release back from the newest, Dec 4 2026)
+# (gh_2.106.0_checksums.txt, also matching the asset digests in GitHub's release API).
+# The binary hashes are of bin/gh inside each verified zip.
+GH_VERSION="2.106.0"
+GH_RELEASE_URL="https://github.com/cli/cli/releases/download/v${GH_VERSION}"
+GH_ZIP_SHA256_arm64="22b2b723dfbc69b6022b1b08604ff51c0db5aa8b6774b4ced1a47b8413a995d6"
+GH_ZIP_SHA256_amd64="f43a04a5ffe0717e2e39d7591cbc50db24c6c38d09d0ea4998be27cd197758e3"
+GH_BIN_SHA256_arm64="0a46446a5eb024301670cde2fc78025e5489849809bc3597234a9a01b08e18ff"
+GH_BIN_SHA256_amd64="77b48ef833beeebc9f0e1692d6fda27a7587e1b35b68e82b592be9bb973d633b"
+
+NOC_HOME="${HOME}/hermes-noc"
+BIN_DIR="${NOC_HOME}/bin"
+GH="${BIN_DIR}/gh"
+STATE_DIR="${NOC_HOME}/state"
+LOG_DIR="${NOC_HOME}/logs"
+SIGNIN_LOG="${STATE_DIR}/signin.log"
+SIGNIN_PID="${STATE_DIR}/signin.pid"
+SIGNIN_URL="https://github.com/login/device"
+INVITE_URL="https://github.com/orgs/${ORG}/invitation"
+
+LOG_FILE=""
+CHECK_ONLY=0
+KIT_TAG=""
+SIGNIN_WAIT=300
+OPEN_BROWSER=1
+ARCH=""
+
+# Keep gh quiet and non-interactive in the calls this script makes.
+export GH_NO_UPDATE_NOTIFIER=1 GH_NO_EXTENSION_UPDATE_NOTIFIER=1 GH_SPINNER_DISABLED=1 NO_COLOR=1
+
+# ---- Output -------------------------------------------------------------------
+say() {
+  printf '%s\n' "$*"
+  if [ -n "$LOG_FILE" ]; then
+    printf '%s %s\n' "$(/bin/date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG_FILE" 2>/dev/null || true
+  fi
+}
+ok()   { say "  OK    $*"; }
+info() { say "        $*"; }
+todo() { say "  TODO  $*"; }
+bad()  { say "  STOP  $*"; }
+step() { say ""; say "== $* =="; }
+
+finish() {
+  # finish CODE MESSAGE...
+  local code="$1"; shift
+  say ""
+  if [ "$code" -eq 0 ]; then say "RESULT: OK (exit 0)"; else say "RESULT: stopped (exit $code)"; fi
+  for line in "$@"; do say "$line"; done
+  exit "$code"
+}
+
+usage() {
+  /usr/bin/sed -n '/^# Usage:/,/^#  44/p' "${BASH_SOURCE[0]:-$0}" 2>/dev/null | /usr/bin/sed 's/^# \{0,1\}//'
+}
+
+# ---- Helpers ------------------------------------------------------------------
+sha256_of() { /usr/bin/shasum -a 256 "$1" 2>/dev/null | /usr/bin/awk '{print $1}'; }
+
+detect_arch() {
+  if [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" = "1" ]; then
+    ARCH="arm64"            # Apple silicon (also when the shell runs under Rosetta)
+  elif [ "$(/usr/bin/uname -m)" = "x86_64" ]; then
+    ARCH="amd64"            # Intel
+  else
+    ARCH=""
+  fi
+}
+
+pinned_zip_sha() { if [ "$ARCH" = "arm64" ]; then echo "$GH_ZIP_SHA256_arm64"; else echo "$GH_ZIP_SHA256_amd64"; fi; }
+pinned_bin_sha() { if [ "$ARCH" = "arm64" ]; then echo "$GH_BIN_SHA256_arm64"; else echo "$GH_BIN_SHA256_amd64"; fi; }
+
+# 0 = installed and matches the pin, 1 = missing, 2 = present but different
+gh_state() {
+  [ -f "$GH" ] || return 1
+  [ "$(sha256_of "$GH")" = "$(pinned_bin_sha)" ] || return 2
+  return 0
+}
+
+signed_in() { "$GH" auth status --hostname "$GH_HOSTNAME" >/dev/null 2>&1; }
+gh_login_name() { "$GH" api user --jq .login 2>/dev/null; }
+
+signin_pending() {
+  # A background `gh auth login` started by this script is still waiting for approval.
+  [ -f "$SIGNIN_PID" ] || return 1
+  local pid
+  pid="$(/bin/cat "$SIGNIN_PID" 2>/dev/null)"
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  /bin/kill -0 "$pid" 2>/dev/null || return 1
+  /bin/ps -p "$pid" -o command= 2>/dev/null | /usr/bin/grep -q 'auth login' || return 1
+  return 0
+}
+
+signin_code() {
+  [ -f "$SIGNIN_LOG" ] || return 1
+  /usr/bin/grep -Eo 'one-time code: [A-Z0-9]{4}-[A-Z0-9]{4}' "$SIGNIN_LOG" 2>/dev/null \
+    | /usr/bin/tail -n 1 | /usr/bin/sed 's/.*: //'
+}
+
+print_code_block() {
+  local code="$1"
+  say ""
+  say "  +------------------------------------------------------------+"
+  say "  |  GitHub sign-in code:  $code"
+  say "  |  Page: $SIGNIN_URL"
+  say "  +------------------------------------------------------------+"
+  say ""
+  say "  Person at the keyboard: on that page, sign in to GitHub with your work"
+  say "  account (two-step sign-in), type the code above, and click Authorize"
+  say "  GitHub CLI. The code is also on your clipboard. It expires in about 15 minutes."
+  say "  Then tell the AI agent you're done; it runs this script again."
+}
+
+# ---- Platform -----------------------------------------------------------------
+check_platform() {
+  if [ "$(/usr/bin/uname -s)" != "Darwin" ]; then
+    bad "This launcher is for macOS only. This computer reports $(/usr/bin/uname -s)."
+    finish 3 "Ask the person who sent you this link what to use on this computer."
+  fi
+  if [ "$(/usr/bin/id -u)" = "0" ]; then
+    bad "Don't run this as root or with sudo. It needs no admin rights."
+    finish 3 "Run it again as the normal user: /bin/bash ~/hermes-noc/bootstrap.sh"
+  fi
+  local ver major
+  ver="$(/usr/bin/sw_vers -productVersion 2>/dev/null)"
+  major="${ver%%.*}"
+  case "$major" in ''|*[!0-9]*) major=0 ;; esac
+  detect_arch
+  if [ -z "$ARCH" ]; then
+    bad "Unknown processor type ($(/usr/bin/uname -m))."
+    finish 3 "Ask the person who sent you this link for help."
+  fi
+  if [ "$major" -lt 12 ]; then
+    bad "macOS $ver is too old. GitHub's gh tool needs macOS 12 or newer."
+    finish 3 "Update macOS (Apple menu > System Settings > General > Software Update), then try again."
+  fi
+  ok "macOS $ver, $( [ "$ARCH" = arm64 ] && echo 'Apple silicon' || echo 'Intel' ) ($ARCH)"
+}
+
+# ---- Step 1: gh ---------------------------------------------------------------
+step_gh() {
+  step "Step 1 of 4: GitHub's gh tool ($GH_VERSION)"
+  gh_state; local st=$?
+  if [ $st -eq 0 ]; then
+    ok "gh $GH_VERSION is in $BIN_DIR and matches the pinned checksum."
+    return 0
+  fi
+  if [ $st -eq 2 ]; then
+    info "$GH is not the pinned gh $GH_VERSION; replacing it with the verified download."
+  fi
+
+  local zipname="gh_${GH_VERSION}_macOS_${ARCH}.zip"
+  local url="${GH_RELEASE_URL}/${zipname}"
+  local work
+  /bin/mkdir -p "$BIN_DIR" "$NOC_HOME" || finish 12 "Couldn't create $BIN_DIR."
+  work="$(/usr/bin/mktemp -d "${NOC_HOME}/.tmp-gh.XXXXXX")" || finish 12 "Couldn't create a temporary folder in $NOC_HOME."
+
+  info "Downloading $url"
+  if ! /usr/bin/curl -fsSL --http1.1 --retry 4 --retry-delay 15 --connect-timeout 30 -o "$work/$zipname" "$url"; then
+    /bin/rm -rf "$work"
+    bad "Couldn't download gh from GitHub (network problem or GitHub busy)."
+    finish 10 "Check the internet connection and run the script again in a minute."
+  fi
+
+  local got want
+  got="$(sha256_of "$work/$zipname")"; want="$(pinned_zip_sha)"
+  if [ "$got" != "$want" ]; then
+    /bin/mkdir -p "${NOC_HOME}/rejected"
+    /bin/mv "$work/$zipname" "${NOC_HOME}/rejected/$zipname" 2>/dev/null
+    /bin/rm -rf "$work"
+    bad "CHECKSUM MISMATCH for $zipname."
+    info "expected sha256 $want"
+    info "got      sha256 $got"
+    finish 11 "The download is not the file this launcher trusts. Nothing was installed." \
+      "AI agent: STOP here. Do not retry, do not download gh some other way, do not work around this." \
+      "Person: send this output to the person who sent you the link. The file is kept in ${NOC_HOME}/rejected."
+  fi
+  ok "Download matches the pinned sha256 ($want)."
+
+  if ! /usr/bin/unzip -q -o "$work/$zipname" "gh_${GH_VERSION}_macOS_${ARCH}/bin/gh" -d "$work/x"; then
+    /bin/rm -rf "$work"
+    finish 12 "Couldn't unpack $zipname. Run the script again; if it repeats, send this output to the person who sent you the link."
+  fi
+  local newbin="$work/x/gh_${GH_VERSION}_macOS_${ARCH}/bin/gh"
+  got="$(sha256_of "$newbin")"; want="$(pinned_bin_sha)"
+  if [ "$got" != "$want" ]; then
+    /bin/rm -rf "$work"
+    bad "CHECKSUM MISMATCH for the gh program inside the zip."
+    info "expected sha256 $want"
+    info "got      sha256 $got"
+    finish 11 "Nothing was installed. AI agent: STOP here; do not work around this." \
+      "Person: send this output to the person who sent you the link."
+  fi
+  /bin/chmod 755 "$newbin"
+  /bin/mv -f "$newbin" "$GH.new" && /bin/mv -f "$GH.new" "$GH"
+  /bin/rm -rf "$work"
+
+  local v
+  if ! v="$("$GH" --version 2>&1 | /usr/bin/head -n 1)"; then
+    bad "gh was installed but won't run: $v"
+    finish 12 "Send this output to the person who sent you the link."
+  fi
+  ok "Installed $v at $GH"
+}
+
+# ---- Step 2: sign in ----------------------------------------------------------
+start_signin() {
+  /bin/mkdir -p "$STATE_DIR"
+  : >"$SIGNIN_LOG"
+  # Started in its own session so it keeps waiting for the approval after this script
+  # (and the AI agent's command) ends. gh prints a one-time code and polls GitHub.
+  if [ -x /usr/bin/perl ]; then
+    /usr/bin/nohup /usr/bin/perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or exit 127' \
+      "$GH" auth login --hostname "$GH_HOSTNAME" --git-protocol https --web --clipboard \
+      </dev/null >>"$SIGNIN_LOG" 2>&1 &
+  else
+    /usr/bin/nohup "$GH" auth login --hostname "$GH_HOSTNAME" --git-protocol https --web --clipboard \
+      </dev/null >>"$SIGNIN_LOG" 2>&1 &
+  fi
+  echo $! >"$SIGNIN_PID"
+  local i=0
+  while [ $i -lt 30 ]; do
+    [ -n "$(signin_code)" ] && return 0
+    signin_pending || break
+    /bin/sleep 1; i=$((i + 1))
+  done
+  [ -n "$(signin_code)" ]
+}
+
+step_signin() {
+  step "Step 2 of 4: GitHub sign-in"
+  if signed_in; then
+    ok "Signed in to GitHub as $(gh_login_name)."
+    return 0
+  fi
+
+  if signin_pending && [ -n "$(signin_code)" ]; then
+    local code; code="$(signin_code)"
+    info "A sign-in is waiting for approval (code $code). Waiting up to $SIGNIN_WAIT seconds..."
+    local waited=0
+    while [ $waited -lt "$SIGNIN_WAIT" ]; do
+      if signed_in; then
+        ok "Signed in to GitHub as $(gh_login_name)."
+        /bin/rm -f "$SIGNIN_PID"
+        return 0
+      fi
+      signin_pending || break
+      /bin/sleep 5; waited=$((waited + 5))
+    done
+    if signed_in; then ok "Signed in to GitHub as $(gh_login_name)."; /bin/rm -f "$SIGNIN_PID"; return 0; fi
+    if signin_pending; then
+      todo "Still waiting for the approval in the browser."
+      print_code_block "$code"
+      finish 20 "AI agent: show the person the code above, wait until they say it's approved, then run the script again."
+    fi
+    info "The sign-in attempt ended without a login. Last lines from gh:"
+    /usr/bin/tail -n 5 "$SIGNIN_LOG" 2>/dev/null | while IFS= read -r l; do info "  $l"; done
+    info "Starting a new sign-in."
+  fi
+
+  # A leftover sign-in with no code shown is no use to anyone; end it before starting fresh.
+  if signin_pending; then /bin/kill "$(/bin/cat "$SIGNIN_PID")" 2>/dev/null || true; fi
+
+  local attempts=0
+  [ -f "$STATE_DIR/signin.attempts" ] && attempts="$(/bin/cat "$STATE_DIR/signin.attempts" 2>/dev/null)"
+  case "$attempts" in ''|*[!0-9]*) attempts=0 ;; esac
+  attempts=$((attempts + 1))
+  /bin/mkdir -p "$STATE_DIR"; echo "$attempts" >"$STATE_DIR/signin.attempts"
+
+  if ! start_signin; then
+    bad "Couldn't start the GitHub sign-in. Last lines from gh:"
+    /usr/bin/tail -n 10 "$SIGNIN_LOG" 2>/dev/null | while IFS= read -r l; do info "  $l"; done
+    finish 21 "Check the internet connection and run the script again." \
+      "If it repeats, send this output to the person who sent you the link."
+  fi
+  if [ "$OPEN_BROWSER" -eq 1 ]; then /usr/bin/open "$SIGNIN_URL" >/dev/null 2>&1 || true; fi
+  todo "Waiting for the person to approve the sign-in in the browser."
+  print_code_block "$(signin_code)"
+  if [ "$attempts" -ge 3 ]; then
+    info "This is sign-in attempt $attempts. If the code keeps changing before it can be used, the"
+    info "background sign-in is being stopped early. AI agent: run this instead, as a background"
+    info "task you can read while it runs, and give the person the code it prints:"
+    info "  $GH auth login --hostname $GH_HOSTNAME --git-protocol https --web"
+  fi
+  finish 20 "AI agent: show the person the code above, wait until they say it's approved, then run the script again."
+}
+
+# ---- Step 3: membership -------------------------------------------------------
+# Sets MEMBER_STATE to active|pending|none|error and MEMBER_DETAIL.
+MEMBER_STATE=""; MEMBER_DETAIL=""
+membership() {
+  local out err rc
+  err="$(/usr/bin/mktemp "${TMPDIR:-/tmp}/hermes-noc.XXXXXX")"
+  out="$("$GH" api "user/memberships/orgs/${ORG}" --jq .state 2>"$err")"; rc=$?
+  MEMBER_DETAIL="$(/usr/bin/head -c 300 "$err" 2>/dev/null | /usr/bin/tr '\n' ' ')"
+  /bin/rm -f "$err"
+  if [ $rc -eq 0 ]; then
+    case "$out" in
+      active)  MEMBER_STATE="active" ;;
+      pending) MEMBER_STATE="pending" ;;
+      *)       MEMBER_STATE="error"; MEMBER_DETAIL="unexpected state '$out'" ;;
+    esac
+  elif printf '%s' "$out $MEMBER_DETAIL" | /usr/bin/grep -q 'HTTP 404'; then
+    MEMBER_STATE="none"
+  else
+    MEMBER_STATE="error"
+  fi
+}
+
+step_member() {
+  step "Step 3 of 4: csg-noc membership"
+  local who; who="$(gh_login_name)"
+  membership
+  case "$MEMBER_STATE" in
+    active)
+      ok "$who is an active member of $ORG." ;;
+    pending)
+      bad "$who has an invite to $ORG that isn't accepted yet."
+      finish 30 "Person: open $INVITE_URL while signed in as $who, accept the invite" \
+        "(GitHub asks for two-step sign-in first if it isn't on yet), then tell the AI agent." \
+        "AI agent: wait for the person, then run the script again."
+      ;;
+    none)
+      bad "$who is not a member of $ORG and has no invite."
+      finish 31 "Person: ask the person who sent you this link to invite the GitHub account '$who' to $ORG." \
+        "Check it's the right account: it should be the one with your work email." \
+        "AI agent: stop here; re-run the script after the person has accepted the invite."
+      ;;
+    *)
+      bad "Couldn't check membership: $MEMBER_DETAIL"
+      finish 32 "Run the script again in a minute. If it repeats, send this output to the person who sent you the link."
+      ;;
+  esac
+}
+
+# ---- Step 4: kit --------------------------------------------------------------
+# Sets KIT_STATE to ok|norepo|norelease|error and KIT_TAG_FOUND.
+KIT_STATE=""; KIT_TAG_FOUND=""; KIT_DETAIL=""
+kit_release() {
+  local out err rc
+  err="$(/usr/bin/mktemp "${TMPDIR:-/tmp}/hermes-noc.XXXXXX")"
+  "$GH" api "repos/${KIT_REPO}" --jq .full_name >/dev/null 2>"$err"; rc=$?
+  if [ $rc -ne 0 ]; then
+    KIT_DETAIL="$(/usr/bin/head -c 300 "$err" | /usr/bin/tr '\n' ' ')"; /bin/rm -f "$err"
+    if printf '%s' "$KIT_DETAIL" | /usr/bin/grep -q 'HTTP 404'; then KIT_STATE="norepo"; else KIT_STATE="error"; fi
+    return
+  fi
+  if [ -n "$KIT_TAG" ]; then
+    out="$("$GH" api "repos/${KIT_REPO}/releases/tags/${KIT_TAG}" --jq .tag_name 2>"$err")"; rc=$?
+  else
+    # "latest" = newest release that is not a pre-release or a draft.
+    out="$("$GH" api "repos/${KIT_REPO}/releases/latest" --jq .tag_name 2>"$err")"; rc=$?
+  fi
+  KIT_DETAIL="$(/usr/bin/head -c 300 "$err" | /usr/bin/tr '\n' ' ')"; /bin/rm -f "$err"
+  if [ $rc -eq 0 ] && [ -n "$out" ]; then
+    KIT_STATE="ok"; KIT_TAG_FOUND="$out"
+  elif printf '%s' "$out $KIT_DETAIL" | /usr/bin/grep -q 'HTTP 404'; then
+    KIT_STATE="norelease"
+  else
+    KIT_STATE="error"
+  fi
+}
+
+kit_dir_for() { local v="${1#v}"; echo "${NOC_HOME}/kit-${v}"; }
+
+step_kit() {
+  step "Step 4 of 4: hermes-kit release"
+  kit_release
+  case "$KIT_STATE" in
+    norepo)
+      bad "Signed in and a member of $ORG, but GitHub doesn't show the hermes-kit repo to this account."
+      finish 41 "Person: ask the person who sent you this link to give your account access to hermes-kit." ;;
+    norelease)
+      if [ -n "$KIT_TAG" ]; then
+        bad "hermes-kit has no release called $KIT_TAG."
+      else
+        bad "The kit hasn't been released yet (hermes-kit has no release)."
+      fi
+      finish 40 "Nothing more to do now. Try again after the person who sent you this link says the kit is out." ;;
+    error)
+      bad "Couldn't look up the kit release: $KIT_DETAIL"
+      finish 42 "Run the script again in a minute. If it repeats, send this output to the person who sent you the link." ;;
+  esac
+
+  local tag="$KIT_TAG_FOUND" dir
+  dir="$(kit_dir_for "$tag")"
+  if [ -d "$dir" ]; then
+    if [ -f "$dir/START-HERE.md" ]; then
+      ok "Kit $tag is already downloaded in $dir"
+      kit_done "$tag" "$dir"
+    fi
+    bad "$dir exists but has no START-HERE.md."
+    finish 43 "Send this output to the person who sent you the link. Don't delete the folder."
+  fi
+
+  info "Downloading kit $tag from $KIT_REPO"
+  local work
+  work="$(/usr/bin/mktemp -d "${NOC_HOME}/.tmp-kit.XXXXXX")" || finish 42 "Couldn't create a temporary folder in $NOC_HOME."
+  /bin/mkdir -p "$work/dl" "$work/x"
+  local tries=0
+  until "$GH" release download "$tag" --repo "$KIT_REPO" --archive tar.gz --dir "$work/dl" --clobber >>"${LOG_FILE:-/dev/null}" 2>&1; do
+    tries=$((tries + 1))
+    if [ $tries -ge 3 ]; then
+      /bin/rm -rf "$work"
+      bad "Couldn't download kit $tag."
+      finish 42 "Check the internet connection and run the script again."
+    fi
+    info "Download failed; trying again in 15 seconds ($tries of 3)."
+    /bin/sleep 15
+  done
+  local tgz
+  tgz="$(/bin/ls "$work/dl"/*.tar.gz 2>/dev/null | /usr/bin/head -n 1)"
+  if [ -z "$tgz" ] || ! /usr/bin/tar -xzf "$tgz" -C "$work/x"; then
+    /bin/rm -rf "$work"
+    finish 42 "Couldn't unpack the kit download. Run the script again."
+  fi
+  # GitHub source archives hold one top-level folder; its name varies, so take whatever it is.
+  local top count
+  count="$(/bin/ls -1 "$work/x" | /usr/bin/wc -l | /usr/bin/tr -d ' ')"
+  top="$work/x/$(/bin/ls -1 "$work/x" | /usr/bin/head -n 1)"
+  if [ "$count" != "1" ] || [ ! -d "$top" ]; then
+    /bin/rm -rf "$work"
+    finish 42 "The kit download didn't look like a GitHub release archive. Send this output to the person who sent you the link."
+  fi
+  if [ ! -f "$top/START-HERE.md" ]; then
+    /bin/rm -rf "$work"
+    bad "The kit release $tag has no START-HERE.md."
+    finish 43 "Send this output to the person who sent you the link."
+  fi
+  # One rename, so a half-finished download never looks like a finished kit.
+  if ! /bin/mv "$top" "$dir"; then
+    /bin/rm -rf "$work"
+    finish 42 "Couldn't move the kit into $dir. Run the script again."
+  fi
+  /bin/rm -rf "$work"
+  ok "Kit $tag downloaded to $dir"
+  kit_done "$tag" "$dir"
+}
+
+kit_done() {
+  /bin/mkdir -p "$STATE_DIR"
+  printf 'tag=%s\ndir=%s\n' "$1" "$2" >"$STATE_DIR/kit.txt"
+  /bin/rm -f "$STATE_DIR/signin.attempts"
+  finish 0 "KIT_DIR=$2" \
+    "NEXT: AI agent, read $2/START-HERE.md in full and follow it exactly, using full paths."
+}
+
+# ---- --check ------------------------------------------------------------------
+run_check() {
+  local first=0
+  note_first() { [ $first -eq 0 ] && first=$1; }
+  say "hermes-noc launcher $LAUNCHER_VERSION: --check (reports only; changes nothing)"
+  say ""
+  if [ "$(/usr/bin/uname -s)" != "Darwin" ]; then bad "Not macOS."; finish 3; fi
+  detect_arch
+  ok "macOS $(/usr/bin/sw_vers -productVersion 2>/dev/null), ${ARCH:-unknown processor}"
+  say "  home folder for the launcher: $NOC_HOME"
+
+  gh_state; local st=$?
+  case $st in
+    0) ok "gh: $("$GH" --version 2>/dev/null | /usr/bin/head -n 1) at $GH, sha256 matches the pin" ;;
+    1) todo "gh: not installed yet (would download gh $GH_VERSION to $GH)"; note_first 10 ;;
+    2) todo "gh: $GH is present but NOT the pinned $GH_VERSION (sha256 $(sha256_of "$GH")); a normal run replaces it"; note_first 11 ;;
+  esac
+  local other; other="$(command -v gh 2>/dev/null || true)"
+  if [ -n "$other" ] && [ "$other" != "$GH" ]; then info "(another gh is on PATH at $other; the launcher doesn't use it)"; fi
+
+  if [ $st -ne 0 ]; then
+    info "sign-in, membership and kit: not checked (needs the launcher's gh first)"
+  elif ! signed_in; then
+    if signin_pending && [ -n "$(signin_code)" ]; then
+      todo "GitHub sign-in: waiting for approval, code $(signin_code) at $SIGNIN_URL"
+    else
+      todo "GitHub sign-in: not signed in"
+    fi
+    note_first 20
+    info "membership and kit: not checked (needs sign-in)"
+  else
+    local who; who="$(gh_login_name)"
+    ok "GitHub sign-in: $who"
+    membership
+    case "$MEMBER_STATE" in
+      active)  ok "$ORG membership: active" ;;
+      pending) todo "$ORG membership: invite not accepted yet ($INVITE_URL)"; note_first 30 ;;
+      none)    todo "$ORG membership: not a member, no invite"; note_first 31 ;;
+      *)       todo "$ORG membership: couldn't check ($MEMBER_DETAIL)"; note_first 32 ;;
+    esac
+    if [ "$MEMBER_STATE" = "active" ]; then
+      kit_release
+      case "$KIT_STATE" in
+        ok)
+          local d; d="$(kit_dir_for "$KIT_TAG_FOUND")"
+          if [ -f "$d/START-HERE.md" ]; then ok "kit: $KIT_TAG_FOUND downloaded at $d"
+          else todo "kit: release $KIT_TAG_FOUND available, not downloaded yet"; note_first 44; fi ;;
+        norelease) todo "kit: no hermes-kit release yet"; note_first 40 ;;
+        norepo)    todo "kit: this account can't see $KIT_REPO"; note_first 41 ;;
+        *)         todo "kit: couldn't check ($KIT_DETAIL)"; note_first 42 ;;
+      esac
+    else
+      info "kit: not checked (needs active membership)"
+    fi
+  fi
+  local k
+  for k in "$NOC_HOME"/kit-*; do [ -d "$k" ] && info "kit folder on disk: $k"; done
+  say ""
+  if [ $first -eq 0 ]; then say "RESULT: everything is ready (exit 0)"; else say "RESULT: not ready yet (exit $first)"; fi
+  exit $first
+}
+
+# ---- Main ---------------------------------------------------------------------
+main() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --check) CHECK_ONLY=1 ;;
+      --kit-tag) shift; KIT_TAG="${1:-}"; [ -n "$KIT_TAG" ] || { usage; exit 2; } ;;
+      --kit-tag=*) KIT_TAG="${1#*=}" ;;
+      --wait) shift; SIGNIN_WAIT="${1:-}" ;;
+      --wait=*) SIGNIN_WAIT="${1#*=}" ;;
+      --no-browser) OPEN_BROWSER=0 ;;
+      -h|--help) usage; exit 0 ;;
+      *) say "Unknown option: $1"; usage; exit 2 ;;
+    esac
+    shift
+  done
+  case "$SIGNIN_WAIT" in ''|*[!0-9]*) say "--wait needs a number of seconds"; exit 2 ;; esac
+
+  if [ $CHECK_ONLY -eq 1 ]; then run_check; fi
+
+  /bin/mkdir -p "$LOG_DIR" 2>/dev/null && LOG_FILE="$LOG_DIR/bootstrap.log"
+  say "hermes-noc launcher $LAUNCHER_VERSION ($(/bin/date '+%Y-%m-%d %H:%M'))"
+  check_platform
+  step_gh
+  step_signin
+  step_member
+  step_kit
+}
+
+# Run only when executed, not when sourced (the tests source it).
+if [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then main "$@"; fi
