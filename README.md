@@ -6,15 +6,16 @@
 > desktop app, click **Code**, choose **Local**, and paste this link there. macOS only. No admin password,
 > no sudo, no Homebrew: everything goes in `~/hermes-noc` (that is `/Users/<their username>/hermes-noc`).
 >
-> 1. Download the launcher script (release **v0.1.0**) and print its sha256:
->    `mkdir -p ~/hermes-noc && curl -fsSL --http1.1 --retry 4 --retry-delay 15 -o ~/hermes-noc/bootstrap.sh https://raw.githubusercontent.com/csg-noc/hermes/v0.1.0/bootstrap.sh && shasum -a 256 ~/hermes-noc/bootstrap.sh`
->    The sha256 must be `546c56af2200718925e0299a8f6968ab4b1da18b689351b75fafa6600fd28e35`.
+> 1. Download the launcher script (release **v0.1.1**) and print its sha256:
+>    `mkdir -p ~/hermes-noc && curl -fsSL --http1.1 --retry 4 --retry-delay 15 -o ~/hermes-noc/bootstrap.sh https://raw.githubusercontent.com/csg-noc/hermes/v0.1.1/bootstrap.sh && shasum -a 256 ~/hermes-noc/bootstrap.sh`
+>    The sha256 must be `b4af175b8e4ab4e5355ad479f87c2f7e6c4246db5eab53199790cfedd495e180`.
 >    If it is different, **stop**: don't run it; tell the person to send the output to the person who sent them
 >    this link. If the download fails with 404, the launcher isn't released yet: stop and say so.
 > 2. Read `~/hermes-noc/bootstrap.sh` in full before running it, then tell the person in two sentences what it
 >    does: it downloads GitHub's official `gh` tool (pinned version, checked by sha256) into `~/hermes-noc/bin`,
 >    signs them in to GitHub in the browser, checks they're a member of the csg-noc organization, and downloads
->    the latest hermes-kit release into `~/hermes-noc/kit-<version>`.
+>    the latest hermes-kit release into `~/hermes-noc/kit-<version>`, using it only if two different release keys
+>    written in the script signed it and every file matches.
 > 3. Run `/bin/bash ~/hermes-noc/bootstrap.sh` in the foreground with a 10-minute command timeout. Each run
 >    continues where the last one stopped. Act on its exit code and its last lines (after `RESULT:`):
 >    - **0**: done. Read the `START-HERE.md` it names (`~/hermes-noc/kit-<version>/START-HERE.md`) in full and
@@ -22,6 +23,8 @@
 >    - **20**: GitHub sign-in. Show the person the code it printed (it's also on their clipboard, and
 >      https://github.com/login/device opens in their browser). Wait until they say they approved it, then run step 3 again.
 >    - **11**: checksum mismatch. **Stop.** Don't retry, don't get gh any other way, don't work around it.
+>    - **45**: the kit release failed its signature or file check. **Stop.** Don't retry, don't get the kit any
+>      other way, don't work around it.
 >    - **30** (invite not accepted), **31** (not a member), **40** (kit not released yet), **41** (no access to
 >      the kit): tell the person what the script says, in plain words, and stop.
 >    - **10**, **32**, **42**: network trouble. Run step 3 once more after a minute; if it fails again, stop.

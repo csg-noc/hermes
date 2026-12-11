@@ -9,8 +9,9 @@
 #   2. Sign the person in to GitHub with a one-time browser code
 #      (`gh auth login --web`). gh keeps the login in the macOS keychain.
 #   3. Check the person is an active member of the csg-noc GitHub organization.
-#   4. Download the latest hermes-kit release into ~/hermes-noc/kit-<version>
-#      (skipped if that folder is already there).
+#   4. Download the latest hermes-kit release into ~/hermes-noc/kit-<version>, and use it only
+#      if two different keys from the list below signed it and every file matches (a folder
+#      already there is checked the same way; one that fails is moved aside, never used).
 #
 # Writes only inside ~/hermes-noc, plus the gh login (macOS keychain, and gh's own
 # settings in ~/.config/gh). Never uses sudo. Never reads, prints or stores a token.
@@ -40,11 +41,12 @@
 #  42  kit download or unpack failed; safe to re-run
 #  43  the kit download has no START-HERE.md
 #  44  (--check only) a kit release exists but isn't downloaded yet
+#  45  KIT RELEASE NOT SIGNED OR CHANGED: stop, don't retry, don't work around it
 
 set -u
 umask 022
 
-LAUNCHER_VERSION="0.1.0"
+LAUNCHER_VERSION="0.1.1"
 ORG="csg-noc"
 KIT_REPO="csg-noc/hermes-kit"
 GH_HOSTNAME="github.com"
@@ -59,6 +61,18 @@ GH_ZIP_SHA256_arm64="22b2b723dfbc69b6022b1b08604ff51c0db5aa8b6774b4ced1a47b8413a
 GH_ZIP_SHA256_amd64="f43a04a5ffe0717e2e39d7591cbc50db24c6c38d09d0ea4998be27cd197758e3"
 GH_BIN_SHA256_arm64="0a46446a5eb024301670cde2fc78025e5489849809bc3597234a9a01b08e18ff"
 GH_BIN_SHA256_amd64="77b48ef833beeebc9f0e1692d6fda27a7587e1b35b68e82b592be9bb973d633b"
+
+# ---- Release signatures ---------------------------------------------------------
+# A kit release is used only when at least SIGNING_REQUIRED different keys from this list signed its
+# RELEASE-MANIFEST (ssh-keygen -Y sign, namespace below) and the files match it. The kit pins the same list; the
+# launcher is released again whenever the list changes. Public keys only.
+SIGNING_REQUIRED=2
+SIGNING_SERIAL=1
+SIGNING_NAMESPACE="csg-noc-release"
+SIGNING_KEYS='signer1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILeUPGvhK/nrWXw4Lf9fD72hINmQ9uNPQ+hJsvjCA3OR
+signer2 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHGQ8GPGXw8ifisv6RKK659WAVUVaLgsS3XMGsHitBgR'
+MANIFEST_FIELDS="format kind repo tag version tree-file tree-sha256 tarball tarball-sha256 keylist-serial"
+OPENSSH_MIN=9
 
 NOC_HOME="${HOME}/hermes-noc"
 BIN_DIR="${NOC_HOME}/bin"
@@ -103,7 +117,7 @@ finish() {
 }
 
 usage() {
-  /usr/bin/sed -n '/^# Usage:/,/^#  44/p' "${BASH_SOURCE[0]:-$0}" 2>/dev/null | /usr/bin/sed 's/^# \{0,1\}//'
+  /usr/bin/sed -n '/^# Usage:/,/^#  45/p' "${BASH_SOURCE[0]:-$0}" 2>/dev/null | /usr/bin/sed 's/^# \{0,1\}//'
 }
 
 # ---- Helpers ------------------------------------------------------------------
@@ -129,7 +143,9 @@ gh_state() {
   return 0
 }
 
-signed_in() { "$GH" auth status --hostname "$GH_HOSTNAME" >/dev/null 2>&1; }
+# --active: only the account gh uses counts. Without it, one stale saved account fails the check even when the
+# active one is fine, and every run starts a new sign-in.
+signed_in() { "$GH" auth status --active --hostname "$GH_HOSTNAME" >/dev/null 2>&1; }
 gh_login_name() { "$GH" api user --jq .login 2>/dev/null; }
 
 signin_pending() {
@@ -434,46 +450,50 @@ step_kit() {
       finish 42 "Run the script again in a minute. If it repeats, send this output to the person who sent you the link." ;;
   esac
 
-  local tag="$KIT_TAG_FOUND" dir
+  local tag="$KIT_TAG_FOUND" dir work
   dir="$(kit_dir_for "$tag")"
+  work="$(/usr/bin/mktemp -d "${NOC_HOME}/.tmp-kit.XXXXXX")" || finish 42 "Couldn't create a temporary folder in $NOC_HOME."
+  /bin/mkdir -p "$work/dl" "$work/x"
+
   if [ -d "$dir" ]; then
-    if [ -f "$dir/START-HERE.md" ]; then
-      ok "Kit $tag is already downloaded in $dir"
+    # A folder from an earlier run is used only if it still matches the signed release (an older launcher
+    # never checked it). One that doesn't is moved aside, never deleted and never used.
+    if ! kit_fetch "$tag" "$work/dl" meta; then
+      /bin/rm -rf "$work"; [ "$KIT_SIG_REFUSED" = 1 ] && kit_refused "$tag" "$KV_WHY"
+      finish 42 "Couldn't download the kit's signature files. Check the internet connection and run the script again."
+    fi
+    KV_WHY=""
+    if kit_verify_signed "$tag" "$work/dl" meta && kit_verify_tree "$dir" "$work/dl/RELEASE-MANIFEST" existing; then
+      /bin/rm -rf "$work"
+      ok "Kit $tag is already downloaded in $dir (signatures and files checked)"
       kit_done "$tag" "$dir"
     fi
-    bad "$dir exists but has no START-HERE.md."
-    finish 43 "Send this output to the person who sent you the link. Don't delete the folder."
+    if [ "${KIT_SIG_REFUSED:-0}" = 1 ]; then /bin/rm -rf "$work"; kit_refused "$tag" "$KV_WHY"; fi
+    local aside; aside="$dir.unverified-$(/bin/date +%Y%m%d-%H%M%S)"
+    /bin/mv "$dir" "$aside" || { /bin/rm -rf "$work"; finish 42 "Couldn't move the old kit folder aside. Run the script again."; }
+    info "The kit folder from an earlier run doesn't match the signed release ($KV_WHY); moved to $aside. Downloading it again."
+    /bin/rm -rf "$work/dl"; /bin/mkdir -p "$work/dl"
   fi
 
   info "Downloading kit $tag from $KIT_REPO"
-  local work
-  work="$(/usr/bin/mktemp -d "${NOC_HOME}/.tmp-kit.XXXXXX")" || finish 42 "Couldn't create a temporary folder in $NOC_HOME."
-  /bin/mkdir -p "$work/dl" "$work/x"
-  local tries=0
-  until "$GH" release download "$tag" --repo "$KIT_REPO" --archive tar.gz --dir "$work/dl" --clobber >>"${LOG_FILE:-/dev/null}" 2>&1; do
-    tries=$((tries + 1))
-    if [ $tries -ge 3 ]; then
-      /bin/rm -rf "$work"
-      bad "Couldn't download kit $tag."
-      finish 42 "Check the internet connection and run the script again."
-    fi
-    info "Download failed; trying again in 15 seconds ($tries of 3)."
-    /bin/sleep 15
-  done
-  local tgz
-  tgz="$(/bin/ls "$work/dl"/*.tar.gz 2>/dev/null | /usr/bin/head -n 1)"
-  if [ -z "$tgz" ] || ! /usr/bin/tar -xzf "$tgz" -C "$work/x"; then
+  if ! kit_fetch "$tag" "$work/dl" full; then
+    /bin/rm -rf "$work"; [ "$KIT_SIG_REFUSED" = 1 ] && kit_refused "$tag" "$KV_WHY"
+    bad "Couldn't download kit $tag."; finish 42 "Check the internet connection and run the script again."
+  fi
+  # Signatures and the tarball are checked BEFORE anything is unpacked.
+  kit_verify_signed "$tag" "$work/dl" full || { /bin/rm -rf "$work"; kit_refused "$tag" "$KV_WHY"; }
+  local tgz="$work/dl/hermes-kit-${tag#v}.tar.gz"
+  if ! /usr/bin/tar -xzf "$tgz" -C "$work/x"; then
     /bin/rm -rf "$work"
     finish 42 "Couldn't unpack the kit download. Run the script again."
   fi
-  # GitHub source archives hold one top-level folder; its name varies, so take whatever it is.
   local top count
-  count="$(/bin/ls -1 "$work/x" | /usr/bin/wc -l | /usr/bin/tr -d ' ')"
-  top="$work/x/$(/bin/ls -1 "$work/x" | /usr/bin/head -n 1)"
-  if [ "$count" != "1" ] || [ ! -d "$top" ]; then
-    /bin/rm -rf "$work"
-    finish 42 "The kit download didn't look like a GitHub release archive. Send this output to the person who sent you the link."
+  count="$(/bin/ls -1A "$work/x" | /usr/bin/wc -l | /usr/bin/tr -d ' ')"
+  top="$work/x/$(/bin/ls -1A "$work/x" | /usr/bin/head -n 1)"
+  if [ "$count" != "1" ] || [ ! -d "$top" ] || [ -L "$top" ]; then
+    /bin/rm -rf "$work"; kit_refused "$tag" "the release archive does not hold exactly one folder"
   fi
+  kit_verify_tree "$top" "$work/dl/RELEASE-MANIFEST" fresh || { /bin/rm -rf "$work"; kit_refused "$tag" "$KV_WHY"; }
   if [ ! -f "$top/START-HERE.md" ]; then
     /bin/rm -rf "$work"
     bad "The kit release $tag has no START-HERE.md."
@@ -485,8 +505,103 @@ step_kit() {
     finish 42 "Couldn't move the kit into $dir. Run the script again."
   fi
   /bin/rm -rf "$work"
-  ok "Kit $tag downloaded to $dir"
+  ok "Kit $tag downloaded to $dir (signed by $KIT_SIGNERS different keys; every file checked)"
   kit_done "$tag" "$dir"
+}
+
+kit_refused() { # tag reason
+  bad "KIT RELEASE $1 FAILED ITS SIGNATURE OR FILE CHECK: $2"
+  finish 45 "AI agent: STOP here. Don't retry, don't download the kit another way, don't work around this. Nothing was installed. Tell the person to send this output to the person who sent them the link."
+}
+
+# kit_fetch TAG DIR full|meta: the release's RELEASE-MANIFEST and signatures (meta), plus the tarball (full).
+# GitHub's source archive is never used: it has no signatures.
+kit_fetch() {
+  local tag="$1" d="$2" mode="$3" tries=0 names
+  # A release without RELEASE-MANIFEST is not signed: a refusal (KIT_SIG_REFUSED=1), not a download problem.
+  KIT_SIG_REFUSED=0
+  names="$("$GH" release view "$tag" --repo "$KIT_REPO" --json assets --jq '.assets[].name' 2>>"${LOG_FILE:-/dev/null}")" || return 1
+  printf '%s\n' "$names" | /usr/bin/grep -qx RELEASE-MANIFEST || { KIT_SIG_REFUSED=1; KV_WHY="the release has no RELEASE-MANIFEST (not a signed release)"; return 1; }
+  set -- --pattern RELEASE-MANIFEST --pattern 'RELEASE-MANIFEST.*.sig'
+  [ "$mode" = full ] && set -- "$@" --pattern "hermes-kit-${tag#v}.tar.gz"
+  until "$GH" release download "$tag" --repo "$KIT_REPO" "$@" --dir "$d" --clobber >>"${LOG_FILE:-/dev/null}" 2>&1; do
+    tries=$((tries + 1)); [ $tries -ge 3 ] && return 1
+    info "Download failed; trying again in 15 seconds ($tries of 3)."; /bin/sleep 15
+  done
+  return 0
+}
+
+mf_get() { /usr/bin/sed -n "s/^$2=//p" "$1" | /usr/bin/head -n 1; }
+
+# kit_verify_signed TAG DIR full|meta: sets KV_WHY to the reason and returns 1 when the release must not be used.
+# Sets KIT_SIGNERS (distinct keys that signed) and KIT_SIG_REFUSED=1 (a refusal, not a download problem).
+kit_verify_signed() {
+  local tag="$1" d="$2" m="$2/RELEASE-MANIFEST" line fields="" f ver
+  KIT_SIG_REFUSED=1; KIT_SIGNERS=0
+  [ -f "$m" ] || { KV_WHY="the release has no RELEASE-MANIFEST (not a signed release)"; return 1; }
+  [ "$(/usr/bin/wc -c < "$m" | /usr/bin/tr -d ' ')" -le 4096 ] || { KV_WHY="RELEASE-MANIFEST is too big"; return 1; }
+  while IFS= read -r line || [ -n "$line" ]; do
+    printf '%s\n' "$line" | /usr/bin/grep -qE '^[a-z0-9-]+=[!-~]+$' || { KV_WHY="RELEASE-MANIFEST has a malformed line"; return 1; }
+    fields="$fields ${line%%=*}"
+  done < "$m"
+  [ "${fields# }" = "$MANIFEST_FIELDS" ] || { KV_WHY="RELEASE-MANIFEST fields are not the expected ones"; return 1; }
+  ver="${tag#v}"
+  [ "$(mf_get "$m" format)" = "csg-noc-release-manifest/1" ] && [ "$(mf_get "$m" kind)" = kit ] \
+    && [ "$(mf_get "$m" repo)" = "$KIT_REPO" ] && [ "$(mf_get "$m" tag)" = "$tag" ] && [ "$(mf_get "$m" version)" = "$ver" ] \
+    && [ "$(mf_get "$m" tree-file)" = KIT-TREE.sha256 ] && [ "$(mf_get "$m" tarball)" = "hermes-kit-$ver.tar.gz" ] \
+    || { KV_WHY="RELEASE-MANIFEST is not for $KIT_REPO $tag"; return 1; }
+  for f in tree-sha256 tarball-sha256; do
+    mf_get "$m" "$f" | /usr/bin/grep -qE '^[0-9a-f]{64}$' || { KV_WHY="RELEASE-MANIFEST $f is malformed"; return 1; }
+  done
+  # ssh-keygen by absolute path, empty environment (no agent), OpenSSH 9 or newer
+  local sv; sv="$(env -i /usr/bin/ssh -V 2>&1 | /usr/bin/sed -n 's/^OpenSSH_\([0-9]*\)\..*/\1/p')"
+  [ -n "$sv" ] && [ "$sv" -ge "$OPENSSH_MIN" ] || { KV_WHY="this Mac's OpenSSH is older than $OPENSSH_MIN.0 (can't check signatures)"; return 1; }
+  local al="$d/allowed_signers" n t k s seen="" count=0 names nm
+  : > "$al"
+  printf '%s\n' "$SIGNING_KEYS" | while read -r n t k; do
+    [ -n "$n" ] && [ "$t" = ssh-ed25519 ] && printf '%s namespaces="%s" %s %s\n' "$n" "$SIGNING_NAMESPACE" "$t" "$k"; done > "$al"
+  for s in "$d"/RELEASE-MANIFEST.*.sig; do
+    [ -f "$s" ] || continue
+    count=$((count + 1)); [ $count -le 8 ] || { KV_WHY="more than 8 signature files"; return 1; }
+    [ "$(/usr/bin/wc -c < "$s" | /usr/bin/tr -d ' ')" -le 4096 ] || continue
+    names="$(env -i /usr/bin/ssh-keygen -Y find-principals -s "$s" -f "$al" 2>/dev/null)"
+    for nm in $names; do
+      if env -i /usr/bin/ssh-keygen -Y verify -f "$al" -I "$nm" -n "$SIGNING_NAMESPACE" -s "$s" < "$m" >/dev/null 2>&1; then
+        k="$(printf '%s\n' "$SIGNING_KEYS" | /usr/bin/awk -v n="$nm" '$1 == n {print $3}')"
+        [ -n "$k" ] && seen="$seen
+$k"
+      fi
+    done
+  done
+  KIT_SIGNERS="$(printf '%s\n' "$seen" | /usr/bin/grep . | /usr/bin/sort -u | /usr/bin/wc -l | /usr/bin/tr -d ' ')"
+  [ "$KIT_SIGNERS" -ge "$SIGNING_REQUIRED" ] && [ "$SIGNING_REQUIRED" -ge 2 ] \
+    || { KV_WHY="$KIT_SIGNERS valid signature(s) from the pinned keys; $SIGNING_REQUIRED needed"; return 1; }
+  if [ "$3" = full ]; then
+    local tgz="$d/hermes-kit-$ver.tar.gz"
+    [ -f "$tgz" ] && [ "$(/usr/bin/shasum -a 256 "$tgz" | /usr/bin/awk '{print $1}')" = "$(mf_get "$m" tarball-sha256)" ] \
+      || { KV_WHY="the downloaded archive does not match the signed manifest"; return 1; }
+  fi
+  KIT_SIG_REFUSED=0
+  return 0
+}
+
+# kit_verify_tree FOLDER MANIFEST fresh|existing: every file listed in KIT-TREE.sha256 matches, nothing else is
+# there (no links), KIT-TREE.sha256 and KIT_VERSION match the signed manifest. "existing" also accepts the
+# Python caches and Finder files a used kit folder gains (__pycache__, .pyc, .DS_Store).
+kit_verify_tree() {
+  local top="$1" m="$2" tf="$1/KIT-TREE.sha256" listed found extra
+  [ -f "$tf" ] && [ "$(/usr/bin/shasum -a 256 "$tf" | /usr/bin/awk '{print $1}')" = "$(mf_get "$m" tree-sha256)" ] \
+    || { KV_WHY="KIT-TREE.sha256 does not match the signed manifest"; return 1; }
+  [ "$(/usr/bin/sed -n 's/^KIT_VERSION=//p' "$top/VERSIONS.lock" 2>/dev/null | /usr/bin/tr -d '\r' | /usr/bin/head -n 1)" = "$(mf_get "$m" version)" ] \
+    || { KV_WHY="the kit's VERSIONS.lock does not say version $(mf_get "$m" version)"; return 1; }
+  [ -z "$(cd "$top" && /usr/bin/find . -type l | /usr/bin/head -n 1)" ] || { KV_WHY="the kit folder holds a link"; return 1; }
+  (cd "$top" && /usr/bin/shasum -a 256 -c --quiet KIT-TREE.sha256 >/dev/null 2>&1) || { KV_WHY="a kit file does not match KIT-TREE.sha256"; return 1; }
+  listed="$(/usr/bin/sed -E 's/^[0-9a-f]{64} [ *]//' "$tf" | /usr/bin/sort)"
+  found="$(cd "$top" && /usr/bin/find . -type f ! -path ./KIT-TREE.sha256 | /usr/bin/sed 's|^\./||' | /usr/bin/sort)"
+  if [ "$3" = existing ]; then found="$(printf '%s\n' "$found" | /usr/bin/grep -vE '(^|/)(__pycache__/.*|[^/]*\.pyc|\.DS_Store)$')"; fi
+  extra="$(/usr/bin/comm -13 <(printf '%s\n' "$listed") <(printf '%s\n' "$found") | /usr/bin/head -n 3 | /usr/bin/tr '\n' ' ')"
+  [ -z "$extra" ] || { KV_WHY="files the release does not list: $extra"; return 1; }
+  return 0
 }
 
 kit_done() {
