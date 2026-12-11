@@ -73,7 +73,7 @@ SIGNING_KEYS='signer1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILeUPGvhK/nrWXw4Lf9fD7
 signer2 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHGQ8GPGXw8ifisv6RKK659WAVUVaLgsS3XMGsHitBgR'
 MANIFEST_FIELDS="format kind repo tag version tree-file tree-sha256 tarball tarball-sha256 keylist-serial"
 OPENSSH_MIN=9
-# Oldest kit this launcher accepts (F-0095): "latest" and pre-release flags are unsigned GitHub metadata, so an
+# Oldest kit this launcher accepts: "latest" and pre-release flags are unsigned GitHub metadata, so an
 # older signed kit is refused even when GitHub points at it. Raised with each launcher release.
 KIT_MIN_VERSION="1.0.0-pre.4"
 
@@ -512,7 +512,7 @@ step_kit() {
 }
 
 # kit_aside DIR: move a kit folder that failed its checks out of the way (never deleted, never used) and forget
-# it in kit.txt (F-0094). Prints the new path.
+# it in kit.txt. Prints the new path.
 kit_aside() {
   local aside; aside="$1.unverified-$(/bin/date +%Y%m%d-%H%M%S)"
   [ -d "$1" ] || return 0
@@ -626,7 +626,7 @@ $k"
 # kit_verify_tree FOLDER MANIFEST fresh|existing: every file listed in KIT-TREE.sha256 matches, nothing else is
 # there (no links), KIT-TREE.sha256 and KIT_VERSION match the signed manifest. "existing" also accepts the
 # Python caches and Finder files a used kit folder gains (__pycache__, .pyc, .DS_Store) and the install stages'
-# own logs/ folder (F-0093: every stage writes KIT/logs).
+# own logs/ folder (every install step writes there).
 kit_verify_tree() {
   local top="$1" m="$2" tf="$1/KIT-TREE.sha256" listed found extra
   [ -f "$tf" ] && [ "$(/usr/bin/shasum -a 256 "$tf" | /usr/bin/awk '{print $1}')" = "$(mf_get "$m" tree-sha256)" ] \
@@ -697,7 +697,7 @@ run_check() {
         ok)
           local d; d="$(kit_dir_for "$KIT_TAG_FOUND")"
           if [ -d "$d" ]; then
-            # F-0094: a folder already there counts as ready only if it still matches the signed release
+            # a folder already there counts as ready only if it still matches the signed release
             local w; w="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/hermes-noc-check.XXXXXX")"; /bin/mkdir -p "$w/dl"
             KV_WHY="couldn't download the release's signature files"
             if kit_fetch "$KIT_TAG_FOUND" "$w/dl" meta && kit_verify_signed "$KIT_TAG_FOUND" "$w/dl" meta \
