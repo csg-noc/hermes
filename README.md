@@ -8,7 +8,7 @@
 >
 > 1. Download the launcher script (release **v0.1.1**) and print its sha256:
 >    `mkdir -p ~/hermes-noc && curl -fsSL --http1.1 --retry 4 --retry-delay 15 -o ~/hermes-noc/bootstrap.sh https://raw.githubusercontent.com/csg-noc/hermes/v0.1.1/bootstrap.sh && shasum -a 256 ~/hermes-noc/bootstrap.sh`
->    The sha256 must be `b4af175b8e4ab4e5355ad479f87c2f7e6c4246db5eab53199790cfedd495e180`.
+>    The sha256 must be `3c87e59f70cc89752e65b53b10e009a25e4d0e0473dedf541402e09f154a9d86`.
 >    If it is different, **stop**: don't run it; tell the person to send the output to the person who sent them
 >    this link. If the download fails with 404, the launcher isn't released yet: stop and say so.
 > 2. Read `~/hermes-noc/bootstrap.sh` in full before running it, then tell the person in two sentences what it

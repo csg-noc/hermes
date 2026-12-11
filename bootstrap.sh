@@ -73,6 +73,9 @@ SIGNING_KEYS='signer1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILeUPGvhK/nrWXw4Lf9fD7
 signer2 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHGQ8GPGXw8ifisv6RKK659WAVUVaLgsS3XMGsHitBgR'
 MANIFEST_FIELDS="format kind repo tag version tree-file tree-sha256 tarball tarball-sha256 keylist-serial"
 OPENSSH_MIN=9
+# Oldest kit this launcher accepts (F-0095): "latest" and pre-release flags are unsigned GitHub metadata, so an
+# older signed kit is refused even when GitHub points at it. Raised with each launcher release.
+KIT_MIN_VERSION="1.0.0-pre.4"
 
 NOC_HOME="${HOME}/hermes-noc"
 BIN_DIR="${NOC_HOME}/bin"
@@ -459,7 +462,7 @@ step_kit() {
     # A folder from an earlier run is used only if it still matches the signed release (an older launcher
     # never checked it). One that doesn't is moved aside, never deleted and never used.
     if ! kit_fetch "$tag" "$work/dl" meta; then
-      /bin/rm -rf "$work"; [ "$KIT_SIG_REFUSED" = 1 ] && kit_refused "$tag" "$KV_WHY"
+      /bin/rm -rf "$work"; [ "$KIT_SIG_REFUSED" = 1 ] && { kit_aside "$dir" >/dev/null; kit_refused "$tag" "$KV_WHY"; }
       finish 42 "Couldn't download the kit's signature files. Check the internet connection and run the script again."
     fi
     KV_WHY=""
@@ -468,9 +471,8 @@ step_kit() {
       ok "Kit $tag is already downloaded in $dir (signatures and files checked)"
       kit_done "$tag" "$dir"
     fi
-    if [ "${KIT_SIG_REFUSED:-0}" = 1 ]; then /bin/rm -rf "$work"; kit_refused "$tag" "$KV_WHY"; fi
-    local aside; aside="$dir.unverified-$(/bin/date +%Y%m%d-%H%M%S)"
-    /bin/mv "$dir" "$aside" || { /bin/rm -rf "$work"; finish 42 "Couldn't move the old kit folder aside. Run the script again."; }
+    if [ "${KIT_SIG_REFUSED:-0}" = 1 ]; then /bin/rm -rf "$work"; kit_aside "$dir" >/dev/null; kit_refused "$tag" "$KV_WHY"; fi
+    local aside; aside="$(kit_aside "$dir")" || { /bin/rm -rf "$work"; finish 42 "Couldn't move the old kit folder aside. Run the script again."; }
     info "The kit folder from an earlier run doesn't match the signed release ($KV_WHY); moved to $aside. Downloading it again."
     /bin/rm -rf "$work/dl"; /bin/mkdir -p "$work/dl"
   fi
@@ -509,6 +511,16 @@ step_kit() {
   kit_done "$tag" "$dir"
 }
 
+# kit_aside DIR: move a kit folder that failed its checks out of the way (never deleted, never used) and forget
+# it in kit.txt (F-0094). Prints the new path.
+kit_aside() {
+  local aside; aside="$1.unverified-$(/bin/date +%Y%m%d-%H%M%S)"
+  [ -d "$1" ] || return 0
+  /bin/mv "$1" "$aside" || return 1
+  if [ -f "$STATE_DIR/kit.txt" ] && /usr/bin/grep -qxF "dir=$1" "$STATE_DIR/kit.txt"; then /bin/rm -f "$STATE_DIR/kit.txt"; fi
+  echo "$aside"
+}
+
 kit_refused() { # tag reason
   bad "KIT RELEASE $1 FAILED ITS SIGNATURE OR FILE CHECK: $2"
   finish 45 "AI agent: STOP here. Don't retry, don't download the kit another way, don't work around this. Nothing was installed. Tell the person to send this output to the person who sent them the link."
@@ -531,6 +543,31 @@ kit_fetch() {
   return 0
 }
 
+# ver_ge A B: A >= B (a final release ranks above its pre-releases; same rule as the kit's ver_ge)
+ver_ge() {
+  local A="${1#v}" B="${2#v}" pa="" pb=""
+  case "$A" in *-*) pa="${A#*-}"; A="${A%%-*}" ;; esac
+  case "$B" in *-*) pb="${B#*-}"; B="${B%%-*}" ;; esac
+  local IFS=.; local -a a=($A) b=($B); local i
+  for i in 0 1 2 3; do
+    local x=${a[$i]:-0} y=${b[$i]:-0}
+    x=${x%%[!0-9]*}; y=${y%%[!0-9]*}; x=${x:-0}; y=${y:-0}
+    ((10#$x > 10#$y)) && return 0
+    ((10#$x < 10#$y)) && return 1
+  done
+  [ -z "$pa" ] && return 0
+  [ -z "$pb" ] && return 1
+  local -a c=($pa) d=($pb); i=0
+  while [ $i -lt ${#c[@]} ] && [ $i -lt ${#d[@]} ]; do
+    x="${c[$i]}"; y="${d[$i]}"; i=$((i+1))
+    [ "$x" = "$y" ] && continue
+    case "$x" in *[!0-9]*|"") case "$y" in *[!0-9]*|"") ;; *) return 0 ;; esac ;;
+      *) case "$y" in *[!0-9]*|"") return 1 ;; *) ((10#$x > 10#$y)) && return 0; return 1 ;; esac ;; esac
+    [ "$(printf '%s\n%s\n' "$x" "$y" | LC_ALL=C /usr/bin/sort | /usr/bin/head -n 1)" = "$y" ] && return 0; return 1
+  done
+  [ ${#c[@]} -ge ${#d[@]} ]
+}
+
 mf_get() { /usr/bin/sed -n "s/^$2=//p" "$1" | /usr/bin/head -n 1; }
 
 # kit_verify_signed TAG DIR full|meta: sets KV_WHY to the reason and returns 1 when the release must not be used.
@@ -550,6 +587,7 @@ kit_verify_signed() {
     && [ "$(mf_get "$m" repo)" = "$KIT_REPO" ] && [ "$(mf_get "$m" tag)" = "$tag" ] && [ "$(mf_get "$m" version)" = "$ver" ] \
     && [ "$(mf_get "$m" tree-file)" = KIT-TREE.sha256 ] && [ "$(mf_get "$m" tarball)" = "hermes-kit-$ver.tar.gz" ] \
     || { KV_WHY="RELEASE-MANIFEST is not for $KIT_REPO $tag"; return 1; }
+  ver_ge "$ver" "$KIT_MIN_VERSION" || { KV_WHY="kit $ver is older than $KIT_MIN_VERSION, the oldest this launcher accepts"; return 1; }
   for f in tree-sha256 tarball-sha256; do
     mf_get "$m" "$f" | /usr/bin/grep -qE '^[0-9a-f]{64}$' || { KV_WHY="RELEASE-MANIFEST $f is malformed"; return 1; }
   done
@@ -587,7 +625,8 @@ $k"
 
 # kit_verify_tree FOLDER MANIFEST fresh|existing: every file listed in KIT-TREE.sha256 matches, nothing else is
 # there (no links), KIT-TREE.sha256 and KIT_VERSION match the signed manifest. "existing" also accepts the
-# Python caches and Finder files a used kit folder gains (__pycache__, .pyc, .DS_Store).
+# Python caches and Finder files a used kit folder gains (__pycache__, .pyc, .DS_Store) and the install stages'
+# own logs/ folder (F-0093: every stage writes KIT/logs).
 kit_verify_tree() {
   local top="$1" m="$2" tf="$1/KIT-TREE.sha256" listed found extra
   [ -f "$tf" ] && [ "$(/usr/bin/shasum -a 256 "$tf" | /usr/bin/awk '{print $1}')" = "$(mf_get "$m" tree-sha256)" ] \
@@ -598,7 +637,7 @@ kit_verify_tree() {
   (cd "$top" && /usr/bin/shasum -a 256 -c --quiet KIT-TREE.sha256 >/dev/null 2>&1) || { KV_WHY="a kit file does not match KIT-TREE.sha256"; return 1; }
   listed="$(/usr/bin/sed -E 's/^[0-9a-f]{64} [ *]//' "$tf" | /usr/bin/sort)"
   found="$(cd "$top" && /usr/bin/find . -type f ! -path ./KIT-TREE.sha256 | /usr/bin/sed 's|^\./||' | /usr/bin/sort)"
-  if [ "$3" = existing ]; then found="$(printf '%s\n' "$found" | /usr/bin/grep -vE '(^|/)(__pycache__/.*|[^/]*\.pyc|\.DS_Store)$')"; fi
+  if [ "$3" = existing ]; then found="$(printf '%s\n' "$found" | /usr/bin/grep -vE '(^|/)(__pycache__/.*|[^/]*\.pyc|\.DS_Store)$|^logs/')"; fi
   extra="$(/usr/bin/comm -13 <(printf '%s\n' "$listed") <(printf '%s\n' "$found") | /usr/bin/head -n 3 | /usr/bin/tr '\n' ' ')"
   [ -z "$extra" ] || { KV_WHY="files the release does not list: $extra"; return 1; }
   return 0
@@ -657,7 +696,18 @@ run_check() {
       case "$KIT_STATE" in
         ok)
           local d; d="$(kit_dir_for "$KIT_TAG_FOUND")"
-          if [ -f "$d/START-HERE.md" ]; then ok "kit: $KIT_TAG_FOUND downloaded at $d"
+          if [ -d "$d" ]; then
+            # F-0094: a folder already there counts as ready only if it still matches the signed release
+            local w; w="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/hermes-noc-check.XXXXXX")"; /bin/mkdir -p "$w/dl"
+            KV_WHY="couldn't download the release's signature files"
+            if kit_fetch "$KIT_TAG_FOUND" "$w/dl" meta && kit_verify_signed "$KIT_TAG_FOUND" "$w/dl" meta \
+               && kit_verify_tree "$d" "$w/dl/RELEASE-MANIFEST" existing && [ -f "$d/START-HERE.md" ]; then
+              ok "kit: $KIT_TAG_FOUND downloaded at $d (signatures and files checked)"
+            else
+              todo "kit: the folder at $d is not verified ($KV_WHY); a normal run checks it again"
+              if [ "${KIT_SIG_REFUSED:-0}" = 1 ]; then note_first 45; else note_first 44; fi
+            fi
+            /bin/rm -rf "$w"
           else todo "kit: release $KIT_TAG_FOUND available, not downloaded yet"; note_first 44; fi ;;
         norelease) todo "kit: no hermes-kit release yet"; note_first 40 ;;
         norepo)    todo "kit: this account can't see $KIT_REPO"; note_first 41 ;;
