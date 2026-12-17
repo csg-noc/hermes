@@ -46,7 +46,7 @@
 set -u
 umask 022
 
-LAUNCHER_VERSION="0.1.1"
+LAUNCHER_VERSION="0.1.2"
 ORG="csg-noc"
 KIT_REPO="csg-noc/hermes-kit"
 GH_HOSTNAME="github.com"
@@ -61,6 +61,9 @@ GH_ZIP_SHA256_arm64="22b2b723dfbc69b6022b1b08604ff51c0db5aa8b6774b4ced1a47b8413a
 GH_ZIP_SHA256_amd64="f43a04a5ffe0717e2e39d7591cbc50db24c6c38d09d0ea4998be27cd197758e3"
 GH_BIN_SHA256_arm64="0a46446a5eb024301670cde2fc78025e5489849809bc3597234a9a01b08e18ff"
 GH_BIN_SHA256_amd64="77b48ef833beeebc9f0e1692d6fda27a7587e1b35b68e82b592be9bb973d633b"
+# gh binaries earlier launcher releases pinned (sha256, space-separated). One of these in ~/hermes-noc/bin is an
+# older but genuine gh that a normal run replaces; any other differing gh is a checksum mismatch (stop).
+GH_BIN_SHA256_PREVIOUS=""
 
 # ---- Release signatures ---------------------------------------------------------
 # A kit release is used only when at least SIGNING_REQUIRED different keys from this list signed its
@@ -75,7 +78,7 @@ MANIFEST_FIELDS="format kind repo tag version tree-file tree-sha256 tarball tarb
 OPENSSH_MIN=9
 # Oldest kit this launcher accepts: "latest" and pre-release flags are unsigned GitHub metadata, so an
 # older signed kit is refused even when GitHub points at it. Raised with each launcher release.
-KIT_MIN_VERSION="1.0.0-pre.4"
+KIT_MIN_VERSION="1.0.0-pre.6"
 
 NOC_HOME="${HOME}/hermes-noc"
 BIN_DIR="${NOC_HOME}/bin"
@@ -139,11 +142,13 @@ detect_arch() {
 pinned_zip_sha() { if [ "$ARCH" = "arm64" ]; then echo "$GH_ZIP_SHA256_arm64"; else echo "$GH_ZIP_SHA256_amd64"; fi; }
 pinned_bin_sha() { if [ "$ARCH" = "arm64" ]; then echo "$GH_BIN_SHA256_arm64"; else echo "$GH_BIN_SHA256_amd64"; fi; }
 
-# 0 = installed and matches the pin, 1 = missing, 2 = present but different
+# 0 = installed and matches the pin, 1 = missing, 2 = present but different, 3 = a gh an earlier launcher pinned
 gh_state() {
   [ -f "$GH" ] || return 1
-  [ "$(sha256_of "$GH")" = "$(pinned_bin_sha)" ] || return 2
-  return 0
+  local s; s="$(sha256_of "$GH")"
+  [ "$s" = "$(pinned_bin_sha)" ] && return 0
+  case " $GH_BIN_SHA256_PREVIOUS " in *" $s "*) [ -n "$s" ] && return 3 ;; esac
+  return 2
 }
 
 # --active: only the account gh uses counts. Without it, one stale saved account fails the check even when the
@@ -183,6 +188,7 @@ print_code_block() {
 }
 
 # ---- Platform -----------------------------------------------------------------
+macos_version() { /usr/bin/sw_vers -productVersion 2>/dev/null; }
 check_platform() {
   if [ "$(/usr/bin/uname -s)" != "Darwin" ]; then
     bad "This launcher is for macOS only. This computer reports $(/usr/bin/uname -s)."
@@ -192,17 +198,20 @@ check_platform() {
     bad "Don't run this as root or with sudo. It needs no admin rights."
     finish 3 "Run it again as the normal user: /bin/bash ~/hermes-noc/bootstrap.sh"
   fi
-  local ver major
-  ver="$(/usr/bin/sw_vers -productVersion 2>/dev/null)"
-  major="${ver%%.*}"
+  local ver major minor rest
+  ver="$(macos_version)"
+  major="${ver%%.*}"; rest="${ver#*.}"; [ "$rest" = "$ver" ] && rest=0; minor="${rest%%.*}"
   case "$major" in ''|*[!0-9]*) major=0 ;; esac
+  case "$minor" in ''|*[!0-9]*) minor=0 ;; esac
   detect_arch
   if [ -z "$ARCH" ]; then
     bad "Unknown processor type ($(/usr/bin/uname -m))."
     finish 3 "Ask the person who sent you this link for help."
   fi
-  if [ "$major" -lt 12 ]; then
-    bad "macOS $ver is too old. GitHub's gh tool needs macOS 12 or newer."
+  # The kit needs macOS 13.5 or newer (its VERSIONS.lock MACOS_MIN), and checking the kit's signatures needs the
+  # OpenSSH that comes with it (9 or newer): an older Mac would otherwise get "failed its signature" at the end.
+  if [ "$major" -lt 13 ] || { [ "$major" -eq 13 ] && [ "$minor" -lt 5 ]; }; then
+    bad "macOS $ver is too old. The NOC kit needs macOS 13.5 or newer."
     finish 3 "Update macOS (Apple menu > System Settings > General > Software Update), then try again."
   fi
   ok "macOS $ver, $( [ "$ARCH" = arm64 ] && echo 'Apple silicon' || echo 'Intel' ) ($ARCH)"
@@ -218,6 +227,8 @@ step_gh() {
   fi
   if [ $st -eq 2 ]; then
     info "$GH is not the pinned gh $GH_VERSION; replacing it with the verified download."
+  elif [ $st -eq 3 ]; then
+    info "$GH is the gh an earlier launcher pinned; updating it to $GH_VERSION."
   fi
 
   local zipname="gh_${GH_VERSION}_macOS_${ARCH}.zip"
@@ -667,6 +678,7 @@ run_check() {
     0) ok "gh: $("$GH" --version 2>/dev/null | /usr/bin/head -n 1) at $GH, sha256 matches the pin" ;;
     1) todo "gh: not installed yet (would download gh $GH_VERSION to $GH)"; note_first 10 ;;
     2) todo "gh: $GH is present but NOT the pinned $GH_VERSION (sha256 $(sha256_of "$GH")); a normal run replaces it"; note_first 11 ;;
+    3) todo "gh: $GH is the gh an earlier launcher pinned; a normal run updates it to $GH_VERSION"; note_first 10 ;;
   esac
   local other; other="$(command -v gh 2>/dev/null || true)"
   if [ -n "$other" ] && [ "$other" != "$GH" ]; then info "(another gh is on PATH at $other; the launcher doesn't use it)"; fi
