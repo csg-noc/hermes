@@ -27,7 +27,7 @@
 # Exit codes (the step that stopped):
 #   0  done: kit downloaded; the last line names its START-HERE.md
 #   2  wrong usage
-#   3  this computer can't run it (not macOS, macOS older than 12, or run as root/sudo)
+#   3  this computer can't run it (not macOS, macOS older than 13.5, or run as root/sudo)
 #  10  gh download failed (network); safe to re-run
 #  11  CHECKSUM MISMATCH: stop, don't retry, don't work around it
 #  12  gh downloaded and verified but won't run
@@ -189,6 +189,21 @@ print_code_block() {
 
 # ---- Platform -----------------------------------------------------------------
 macos_version() { /usr/bin/sw_vers -productVersion 2>/dev/null; }
+# The kit needs macOS 13.5 or newer (its VERSIONS.lock MACOS_MIN), and checking the kit's signatures needs the
+# OpenSSH that comes with it (9 or newer): an older Mac would otherwise get "failed its signature" at the end.
+# Returns 0 when this Mac is below the floor; MACOS_VER holds the version it read. Used by the run and by --check.
+macos_too_old() {
+  local major minor rest
+  MACOS_VER="$(macos_version)"
+  major="${MACOS_VER%%.*}"; rest="${MACOS_VER#*.}"; [ "$rest" = "$MACOS_VER" ] && rest=0; minor="${rest%%.*}"
+  case "$major" in ''|*[!0-9]*) major=0 ;; esac
+  case "$minor" in ''|*[!0-9]*) minor=0 ;; esac
+  [ "$major" -lt 13 ] || { [ "$major" -eq 13 ] && [ "$minor" -lt 5 ]; }
+}
+macos_floor_stop() {
+  bad "macOS $MACOS_VER is too old. The NOC kit needs macOS 13.5 or newer."
+  finish 3 "Update macOS (Apple menu > System Settings > General > Software Update), then try again."
+}
 check_platform() {
   if [ "$(/usr/bin/uname -s)" != "Darwin" ]; then
     bad "This launcher is for macOS only. This computer reports $(/usr/bin/uname -s)."
@@ -198,23 +213,13 @@ check_platform() {
     bad "Don't run this as root or with sudo. It needs no admin rights."
     finish 3 "Run it again as the normal user: /bin/bash ~/hermes-noc/bootstrap.sh"
   fi
-  local ver major minor rest
-  ver="$(macos_version)"
-  major="${ver%%.*}"; rest="${ver#*.}"; [ "$rest" = "$ver" ] && rest=0; minor="${rest%%.*}"
-  case "$major" in ''|*[!0-9]*) major=0 ;; esac
-  case "$minor" in ''|*[!0-9]*) minor=0 ;; esac
   detect_arch
   if [ -z "$ARCH" ]; then
     bad "Unknown processor type ($(/usr/bin/uname -m))."
     finish 3 "Ask the person who sent you this link for help."
   fi
-  # The kit needs macOS 13.5 or newer (its VERSIONS.lock MACOS_MIN), and checking the kit's signatures needs the
-  # OpenSSH that comes with it (9 or newer): an older Mac would otherwise get "failed its signature" at the end.
-  if [ "$major" -lt 13 ] || { [ "$major" -eq 13 ] && [ "$minor" -lt 5 ]; }; then
-    bad "macOS $ver is too old. The NOC kit needs macOS 13.5 or newer."
-    finish 3 "Update macOS (Apple menu > System Settings > General > Software Update), then try again."
-  fi
-  ok "macOS $ver, $( [ "$ARCH" = arm64 ] && echo 'Apple silicon' || echo 'Intel' ) ($ARCH)"
+  if macos_too_old; then macos_floor_stop; fi
+  ok "macOS $MACOS_VER, $( [ "$ARCH" = arm64 ] && echo 'Apple silicon' || echo 'Intel' ) ($ARCH)"
 }
 
 # ---- Step 1: gh ---------------------------------------------------------------
@@ -669,8 +674,9 @@ run_check() {
   say "hermes-noc launcher $LAUNCHER_VERSION: --check (reports only; changes nothing)"
   say ""
   if [ "$(/usr/bin/uname -s)" != "Darwin" ]; then bad "Not macOS."; finish 3; fi
+  if macos_too_old; then macos_floor_stop; fi   # same floor as a normal run; --check stays read-only
   detect_arch
-  ok "macOS $(/usr/bin/sw_vers -productVersion 2>/dev/null), ${ARCH:-unknown processor}"
+  ok "macOS $MACOS_VER, ${ARCH:-unknown processor}"
   say "  home folder for the launcher: $NOC_HOME"
 
   gh_state; local st=$?
