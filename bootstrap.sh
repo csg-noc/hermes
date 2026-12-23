@@ -46,7 +46,7 @@
 set -u
 umask 022
 
-LAUNCHER_VERSION="0.1.2"
+LAUNCHER_VERSION="0.1.3"
 ORG="csg-noc"
 KIT_REPO="csg-noc/hermes-kit"
 GH_HOSTNAME="github.com"
@@ -78,7 +78,7 @@ MANIFEST_FIELDS="format kind repo tag version tree-file tree-sha256 tarball tarb
 OPENSSH_MIN=9
 # Oldest kit this launcher accepts: "latest" and pre-release flags are unsigned GitHub metadata, so an
 # older signed kit is refused even when GitHub points at it. Raised with each launcher release.
-KIT_MIN_VERSION="1.0.0-pre.6"
+KIT_MIN_VERSION="1.0.0-pre.8"
 
 NOC_HOME="${HOME}/hermes-noc"
 BIN_DIR="${NOC_HOME}/bin"
@@ -169,8 +169,10 @@ signin_pending() {
 
 signin_code() {
   [ -f "$SIGNIN_LOG" ] || return 1
-  /usr/bin/grep -Eo 'one-time code: [A-Z0-9]{4}-[A-Z0-9]{4}' "$SIGNIN_LOG" 2>/dev/null \
-    | /usr/bin/tail -n 1 | /usr/bin/sed 's/.*: //'
+  # gh prints the code as "! One-time code (ABCD-1234) copied to clipboard" (the pinned gh), or as
+  # "! First copy your one-time code: ABCD-1234" (older gh, or when the clipboard can't be used).
+  /usr/bin/grep -i 'one-time code' "$SIGNIN_LOG" 2>/dev/null | /usr/bin/tail -n 1 \
+    | /usr/bin/grep -Eo '[A-Z0-9]{4}-[A-Z0-9]{4}' | /usr/bin/tail -n 1
 }
 
 print_code_block() {

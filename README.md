@@ -6,9 +6,9 @@
 > desktop app, click **Code**, choose **Local**, and paste this link there. macOS only. No admin password,
 > no sudo, no Homebrew: everything goes in `~/hermes-noc` (that is `/Users/<their username>/hermes-noc`).
 >
-> 1. Download the launcher script (release **v0.1.2**) and print its sha256:
->    `mkdir -p ~/hermes-noc && curl -fsSL --http1.1 --retry 4 --retry-delay 15 -o ~/hermes-noc/bootstrap.sh https://raw.githubusercontent.com/csg-noc/hermes/v0.1.2/bootstrap.sh && shasum -a 256 ~/hermes-noc/bootstrap.sh`
->    The sha256 must be `03e722ff366a4b0b47d57d0436568f7b83aae62c2b74911888cf6e52179201b8`.
+> 1. Download the launcher script (release **v0.1.3**) and print its sha256:
+>    `mkdir -p ~/hermes-noc && curl -fsSL --http1.1 --retry 4 --retry-delay 15 -o ~/hermes-noc/bootstrap.sh https://raw.githubusercontent.com/csg-noc/hermes/v0.1.3/bootstrap.sh && shasum -a 256 ~/hermes-noc/bootstrap.sh`
+>    The sha256 must be `2a02fff5458be4f8455fdacfc64d05e735ffe5a96230a2e6a6eea022d98336c1`.
 >    If it is different, **stop**: don't run it; tell the person to send the output to the person who sent them
 >    this link. If the download fails with 404, the launcher isn't released yet: stop and say so.
 > 2. Read `~/hermes-noc/bootstrap.sh` in full before running it, then tell the person in two sentences what it
